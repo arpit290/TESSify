@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import gc
 import json
+import math
 import os
 import re
 import shlex
@@ -98,6 +99,27 @@ def _check_window_length(window_length: int) -> None:
         raise ValueError(f"window_length must be an odd integer >= 3, got {window_length!r}")
 
 
+def _clean_brightness(raw: object, valid: Iterable[str]) -> dict[str, list[float]]:
+    """Keep only well-formed {image: [lowest, highest]} entries for images in `valid`.
+
+    config.json can be edited by hand or come from another version, so nothing in it is trusted.
+    """
+    if not isinstance(raw, dict):
+        return {}
+    valid = set(valid)
+    cleaned: dict[str, list[float]] = {}
+    for name, pair in raw.items():
+        if name not in valid or not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            continue
+        try:
+            lowest, highest = float(pair[0]), float(pair[1])
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(lowest) and math.isfinite(highest) and lowest <= highest:
+            cleaned[name] = [lowest, highest]
+    return cleaned
+
+
 # --------------------------------------------------------------------------- #
 # Workers (module-level so they can be sent to other processes)
 # --------------------------------------------------------------------------- #
@@ -107,10 +129,44 @@ def _download(filename: str, commands: dict[str, list[str]], cwd: Path) -> None:
         raise RuntimeError(f"download exited with code {result.returncode}")
 
 
+def _flattened_lightcurve(filename: str, kind: str, source_dir: Path,
+                          window_length: int, aperture_mask: str):
+    """Read one FITS file and return its cleaned, flattened light curve.
+
+    Shared by _render() and _measure(), so a plot and its brightness range always describe
+    exactly the same curve.
+    """
+    import lightkurve as lk
+
+    data = lk.read(source_dir / filename)
+    if kind == "tp":
+        data = data.to_lightcurve(aperture_mask=aperture_mask)
+    return data.remove_nans().flatten(window_length=window_length)
+
+
+def _brightness_range(lightcurve) -> tuple[float, float] | None:
+    """Lowest and highest relative brightness of a flattened light curve, or None if it is empty.
+
+    flatten() divides the flux by its own trend, so 1.0 is the star's typical brightness and
+    0.99 means 1% fainter. These are the extremes of the curve exactly as it is plotted
+    (the y-axis range of the graph), so a single outlier point counts.
+    """
+    import numpy as np
+
+    flux = getattr(lightcurve.flux, "value", lightcurve.flux)  # drop the astropy unit, if any
+    if hasattr(flux, "filled"):  # masked array: blank out masked points
+        flux = flux.filled(np.nan)
+    flux = np.asarray(flux, dtype=float)
+    flux = flux[np.isfinite(flux)]
+    if flux.size == 0:
+        return None
+    return float(flux.min()), float(flux.max())
+
+
 def _render(filename: str, kind: str, source_dir: Path, graphs_dir: Path,
             window_length: int = DEFAULT_WINDOW_LENGTH,
-            aperture_mask: str = DEFAULT_APERTURE_MASK) -> None:
-    """Clean one FITS file and save its plot.
+            aperture_mask: str = DEFAULT_APERTURE_MASK) -> tuple[float, float] | None:
+    """Clean one FITS file, save its plot and return its (lowest, highest) relative brightness.
 
     window_length: smoothing window (in data points) used by flatten().
     aperture_mask: pixels summed into a light curve; only used for target pixel files.
@@ -118,12 +174,13 @@ def _render(filename: str, kind: str, source_dir: Path, graphs_dir: Path,
     import matplotlib
     matplotlib.use("Agg")  # no GUI windows, no clash with the Tk viewer
     import matplotlib.pyplot as plt
-    import lightkurve as lk
 
-    data = lk.read(source_dir / filename)
-    if kind == "tp":
-        data = data.to_lightcurve(aperture_mask=aperture_mask)
-    lightcurve = data.remove_nans().flatten(window_length=window_length)
+    lightcurve = _flattened_lightcurve(filename, kind, source_dir, window_length, aperture_mask)
+    try:
+        brightness = _brightness_range(lightcurve)
+    except Exception as error:  # an extra statistic must never cost the user a plot
+        print(f"Could not measure the brightness range of {filename}: {error}")
+        brightness = None
 
     fig, ax = plt.subplots()
     try:
@@ -131,20 +188,45 @@ def _render(filename: str, kind: str, source_dir: Path, graphs_dir: Path,
         fig.savefig(graphs_dir / image_name(filename), bbox_inches="tight")
     finally:
         plt.close(fig)
-        del data, lightcurve
+        del lightcurve
+        gc.collect()
+    return brightness
+
+
+def _measure(filename: str, kind: str, source_dir: Path,
+             window_length: int = DEFAULT_WINDOW_LENGTH,
+             aperture_mask: str = DEFAULT_APERTURE_MASK) -> tuple[float, float] | None:
+    """Return a file's (lowest, highest) relative brightness without making or touching a plot."""
+    lightcurve = _flattened_lightcurve(filename, kind, source_dir, window_length, aperture_mask)
+    try:
+        return _brightness_range(lightcurve)
+    finally:
+        del lightcurve
         gc.collect()
 
 
-def _run_jobs(job: Callable[[str], None], items: Iterable[str],
-              workers: int, executor_cls) -> Iterator[tuple[str, Exception | None]]:
-    """Run jobs while bounding queued futures to avoid large per-file overhead."""
+def _process_file(filename: str, kind: str, source_dir: Path, graphs_dir: Path,
+                  window_length: int, aperture_mask: str,
+                  measure_only: frozenset[str]) -> tuple[float, float] | None:
+    """Plot one file, or - if it is in `measure_only` - just measure it (its plot already exists)."""
+    if filename in measure_only:
+        return _measure(filename, kind, source_dir, window_length, aperture_mask)
+    return _render(filename, kind, source_dir, graphs_dir, window_length, aperture_mask)
+
+
+def _run_jobs(job: Callable[[str], object], items: Iterable[str],
+              workers: int, executor_cls) -> Iterator[tuple[str, object, Exception | None]]:
+    """Run jobs while bounding queued futures to avoid large per-file overhead.
+
+    Yields (item, result, error): `result` is whatever the job returned (None on failure).
+    """
     if workers <= 1:  # inline: simpler tracebacks, no pool start-up cost
         for item in items:
             try:
-                job(item)
-                yield item, None
+                result = job(item)
+                yield item, result, None
             except Exception as error:
-                yield item, error
+                yield item, None, error
         return
 
     pool = executor_cls(max_workers=workers)
@@ -171,11 +253,11 @@ def _run_jobs(job: Callable[[str], None], items: Iterable[str],
             for future in completed:
                 item = futures.pop(future)
                 try:
-                    future.result()
+                    result = future.result()
                     error = None
                 except Exception as caught:
-                    error = caught
-                yield item, error
+                    result, error = None, caught
+                yield item, result, error
                 submit_one()
     finally:  # on Ctrl-C: let running jobs finish, drop queued jobs
         for future in futures:
@@ -195,6 +277,7 @@ class State:
     download_failed: list[str] = field(default_factory=list)
     processed: list[str] = field(default_factory=list)        # image file names
     process_failed: list[str] = field(default_factory=list)
+    brightness_range: dict[str, list[float]] = field(default_factory=dict)  # image name -> [lowest, highest] relative brightness
     reviewed: int = 0                       # count of currently existing reviewed images
     marked: list[str] = field(default_factory=list)           # images flagged in the viewer
     review_index: int = 0                    # current position in the existing-image list
@@ -247,6 +330,7 @@ class State:
         valid = set(existing)
         state.reviewed_images = [name for name in state.reviewed_images if name in valid]
         state.marked = [name for name in state.marked if name in valid]
+        state.brightness_range = _clean_brightness(state.brightness_range, valid)
         state.reviewed = len(state.reviewed_images)
         if state.review_current in valid:
             state.review_index = existing.index(state.review_current)
@@ -481,7 +565,13 @@ class Project:
         aperture_mask: how target pixel ("tp") files become light curves: "all", "pipeline"
                        or "threshold". Ignored for light curve ("lc") files.
 
-        Files that already have a plot are skipped, so new settings only affect new files.
+        Each plot's lowest and highest relative brightness is stored in the project's state
+        (see get_brightness_ranges()).
+
+        Files that already have a plot are not plotted again, so new settings only affect new
+        files. The one exception is a plot whose brightness range was never recorded (made by
+        an older version): that file is read again to measure the range with the settings given
+        here, and its plot and your review decisions are left untouched.
         """
         _check_window_length(window_length)
         if not isinstance(amount, int) or amount < 1:
@@ -492,6 +582,7 @@ class Project:
             raise RuntimeError("No TESS data type is set for this project. Download data first.")
         files = self.state.downloaded[:amount]
         graphs_dir = self.root / GRAPHS_DIR
+        source_dir = self.root / KIND_DIRS[self.state.kind]
         # If a generated plot was deleted, allow the corresponding FITS input to
         # be processed again instead of trusting stale config state.
         existing_processed = {
@@ -503,18 +594,28 @@ class Project:
         self.state.processed = list(dict.fromkeys(
             name for name in self.state.processed if name in existing_processed
         ))
+        self.state.brightness_range = _clean_brightness(self.state.brightness_range, existing_processed)
         self._reconcile_review_state(self.state.processed)
         done = set(existing_processed)
-        pending = [name for name in files if image_name(name) not in done]
-        job = partial(_render, kind=self.state.kind,
-                      source_dir=self.root / KIND_DIRS.get(self.state.kind, ""),
-                      graphs_dir=self.root / GRAPHS_DIR,
-                      window_length=window_length, aperture_mask=aperture_mask)
+        # Plots that exist but have no recorded brightness range only need measuring. If the FITS
+        # file is gone there is nothing to measure, so those are left alone rather than reported
+        # as failures.
+        measure_only = frozenset(
+            name for name in files
+            if image_name(name) in done
+            and image_name(name) not in self.state.brightness_range
+            and (source_dir / name).is_file()
+        )
+        pending = [name for name in files if image_name(name) not in done or name in measure_only]
+        job = partial(_process_file, kind=self.state.kind, source_dir=source_dir,
+                      graphs_dir=graphs_dir, window_length=window_length,
+                      aperture_mask=aperture_mask, measure_only=measure_only)
 
         self._run_stage(job, pending, total=len(files), workers=workers,
                         executor_cls=ProcessPoolExecutor,  # plotting is CPU-bound
                         done=self.state.processed, failed=self.state.process_failed,
-                        record=image_name, progress_callback=progress_callback)
+                        record=image_name, on_result=self._record_brightness,
+                        progress_callback=progress_callback)
 
     @needs_project
     def indprocess(self, filename: str,
@@ -526,10 +627,13 @@ class Project:
             raise RuntimeError("No TESS data type is set for this project. Download data first.")
         output_name = image_name(filename)
         was_processed = output_name in self.state.processed
-        _render(filename, self.state.kind,
-                self.root / KIND_DIRS[self.state.kind], self.root / GRAPHS_DIR,
-                window_length=window_length, aperture_mask=aperture_mask)
+        brightness = _render(filename, self.state.kind,
+                             self.root / KIND_DIRS[self.state.kind], self.root / GRAPHS_DIR,
+                             window_length=window_length, aperture_mask=aperture_mask)
         if was_processed:
+            # The plot changed, so its brightness range must follow it.
+            self.state.brightness_range.pop(output_name, None)
+            self._record_brightness(output_name, brightness)
             # indprocess() overwrites the plot too, so prior review and shortlist
             # decisions no longer describe the newly generated image.
             self.state.reviewed_images = [
@@ -561,6 +665,26 @@ class Project:
                 result.append(name)
                 seen.add(name)
         return result
+
+    @needs_project
+    def get_brightness_ranges(self) -> dict[str, tuple[float, float]]:
+        """Return {image name: (lowest, highest) relative brightness} for existing graphs.
+
+        Relative brightness is the flattened flux, so 1.0 is the star's typical brightness.
+        Graphs without a recorded range (processed by an older version, and not yet measured
+        by process()) are simply absent.
+        """
+        existing = set(self.get_review_images())
+        return {
+            name: (pair[0], pair[1])
+            for name, pair in self.state.brightness_range.items()
+            if name in existing
+        }
+
+    def _record_brightness(self, image: str, brightness: tuple[float, float] | None) -> None:
+        """Store one image's measured (lowest, highest) next to the rest of the project state."""
+        if brightness is not None:
+            self.state.brightness_range[image] = [brightness[0], brightness[1]]
 
     def _reconcile_review_state(self, valid_images: Iterable[str]) -> None:
         """Drop review references to images that are no longer in the project."""
@@ -687,8 +811,13 @@ class Project:
     def _run_stage(self, job, pending: list[str], *, total: int, workers: int, executor_cls,
                    done: list[str], failed: list[str],
                    record: Callable[[str], str] = lambda item: item,
+                   on_result: Callable[[str, object], None] | None = None,
                    progress_callback: Callable[[int, int, str, Exception | None], None] | None = None) -> None:
-        """Run `job` over `pending`, tracking successes/failures and saving periodically."""
+        """Run `job` over `pending`, tracking successes/failures and saving periodically.
+
+        `on_result(recorded_name, result)` is called for every successful job, before the
+        periodic save, so whatever it stores is persisted together with the progress list.
+        """
         finished = total - len(pending)
         unsaved = 0
         done_lookup = set(done)
@@ -704,7 +833,7 @@ class Project:
 
         notify("", None)  # publish real initial state, including a fully resumed stage
         try:
-            for item, error in _run_jobs(job, pending, workers, executor_cls):
+            for item, result, error in _run_jobs(job, pending, workers, executor_cls):
                 finished += 1
                 if error is not None:
                     print(f"{finished}/{total} FAILED: {item} ({error})")
@@ -717,6 +846,8 @@ class Project:
                 if recorded not in done_lookup:
                     done.append(recorded)
                     done_lookup.add(recorded)
+                if on_result is not None:
+                    on_result(recorded, result)
                 if item in failed_lookup:
                     failed.remove(item)
                     failed_lookup.remove(item)

@@ -4,3 +4,5 @@ test.py
 files
 my_project
 TESSify/__pycache__
+dist
+TESSify.egg-info

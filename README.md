@@ -8,6 +8,7 @@ A Python package for helping with detecting exoplanet transit dips in TESS light
 - Load and clean `.fits` light curve or target pixel files
 - Visualize flattened light curves and shortlist transit candidates
 - Tune the flattening window and the pixel selection (`window_length`, `aperture_mask`) to suit your targets
+- Records the lowest and highest relative brightness of every processed file, so graphs can be filtered by it
 - Download and process data in bulk, with parallel downloads and optional multi-core processing
 - Resumable at every stage: stop at any time (even with Ctrl-C) and pick up where you left off
 - Failed downloads and plots are recorded and retried on the next run instead of crashing the batch
@@ -131,13 +132,32 @@ a.process(100, window_length=401, aperture_mask="pipeline")
 
 **`aperture_mask`:** `"all"` adds up every pixel in the cutout, including faint, noisy ones. Other options are `"pipeline"` (the pixels chosen by the TESS mission pipeline, usually cleaner) and `"threshold"` (only pixels above a brightness threshold). If your target pixel plots look noisy, try `"pipeline"`.
 
-Files that already have a plot are skipped, so changing these settings only affects files processed afterwards. To re-plot everything with new settings, delete the images in `Graphs/`, then set `"processed"` to `[]` and `"reviewed"` to `0` in `config.json`. Your shortlist (`"marked"`) is kept.
+Files that already have a plot are skipped, so changing these settings only affects files processed afterwards (the one exception is described under [Brightness range](#brightness-range)). To re-plot everything with new settings, delete the images in `Graphs/`, then set `"processed"` to `[]` and `"reviewed"` to `0` in `config.json`. Your shortlist (`"marked"`) is kept.
 
 To process a single file and get the image name back (it accepts the same settings):
 
 ```python
 image = a.indprocess("tess2019198215352-s0014-0000000261136679-0150-s_lc.fits", window_length=401)
 ```
+
+#### Brightness range
+
+Whenever a file is processed, TESSify also records the **lowest and highest relative brightness** of its light curve in `config.json`, under `brightness_range`, next to the rest of the project's progress. Entries are keyed by image name, like `marked`:
+
+```json
+"brightness_range": {
+  "tess2019198215352-s0014-0000000261136679-0150-s_lc.jpeg": [0.9951, 1.0032]
+}
+```
+
+Relative brightness is the flattened flux, which is what the y-axis of the graph shows: `1.0` is the star's typical brightness, so `0.9951` is about 0.5% fainter. The two numbers are the plain minimum and maximum of the plotted curve, so a single outlier (a flare, a bad data point) moves them. This works the same for `lc` and `tp` files.
+
+```python
+a.get_brightness_ranges()
+# {'tess2019198215352-s0014-0000000261136679-0150-s_lc.jpeg': (0.9951, 1.0032), ...}
+```
+
+Projects processed by an older version have no ranges yet. Run `process` again to fill them in: a file that already has a plot is read once more to measure its range, but **its plot is not regenerated**, so your review decisions stay valid. The measurement uses the `window_length` and `aperture_mask` you pass to that call, so pass the same values you used originally if the range should match the existing plot exactly. Files whose `.fits` file has since been deleted are skipped.
 
 ### Finalising the light curves and watching out for transit dips
 
@@ -198,7 +218,7 @@ a.saveresults("shortlist.json")
 
 ```
 YOUR_PROJECT_NAME/
-├── config.json       # progress for every stage (safe to leave alone)
+├── config.json       # progress for every stage, plus each graph's brightness range (safe to leave alone)
 ├── LightCurves/      # downloaded .fits light curves (type "lc")
 ├── TargetPixels/     # downloaded .fits target pixel files (type "tp")
 └── Graphs/           # plots made by process()
